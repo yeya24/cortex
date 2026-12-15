@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -33,13 +32,25 @@ type multiLevelCache struct {
 //
 // The Name and Value of a postings key can point into the memory-mapped
 // index-header of a block, because the index-header reader returns label
-// values without copying them. The multi-level cache stores postings on the
-// backfill goroutines, after the request that holds the mapping may have
-// returned and the block may have been closed and unmapped. The key must
-// therefore be copied before the store is enqueued, while the caller still
-// holds the mapping.
+// values without copying them. The mapping is only guaranteed to be live
+// while the caller holds the block's reader. The multi-level cache stores
+// postings on its backfill goroutines, which can run after the caller has
+// released the reader and the block has been closed and unmapped, so the key
+// must be copied before the store is enqueued.
+//
+// Name and Value are copied into a single allocation.
 func copyPostingsKey(l labels.Label) labels.Label {
-	return labels.Label{Name: strings.Clone(l.Name), Value: strings.Clone(l.Value)}
+	buf := make([]byte, 0, len(l.Name)+len(l.Value))
+	buf = append(buf, l.Name...)
+	buf = append(buf, l.Value...)
+	s := string(buf)
+	return labels.Label{Name: s[:len(l.Name)], Value: s[len(l.Name):]}
+}
+
+// postingsBackfillItem is a postings entry to store into a cache level.
+type postingsBackfillItem struct {
+	key      labels.Label
+	postings []byte
 }
 
 func (m *multiLevelCache) StorePostings(blockID ulid.ULID, l labels.Label, v []byte, tenant string) {
@@ -91,19 +102,26 @@ func (m *multiLevelCache) FetchMultiPostings(ctx context.Context, blockID ulid.U
 				continue
 			}
 			// The keys of values are the caller's keys. See copyPostingsKey.
-			copied := make(map[labels.Label][]byte, len(values))
+			// Only the items the backfill stores are copied: the backfill stores
+			// at most maxBackfillItems items, and drops the others.
+			toStore := len(values)
+			if m.maxBackfillItems > 0 && toStore > m.maxBackfillItems {
+				toStore = m.maxBackfillItems
+			}
+			dropped := len(values) - toStore
+			items := make([]postingsBackfillItem, 0, toStore)
 			for lbl, b := range values {
-				copied[copyPostingsKey(lbl)] = b
+				if len(items) == toStore {
+					break
+				}
+				items = append(items, postingsBackfillItem{key: copyPostingsKey(lbl), postings: b})
 			}
 			if err := m.backfillProcessor.EnqueueAsync(func() {
-				cnt := 0
-				for lbl, b := range copied {
-					m.postingsCaches[i].StorePostings(blockID, lbl, b, tenant)
-					cnt++
-					if cnt == m.maxBackfillItems {
-						m.backfillDroppedItems[storecache.CacheTypePostings].Add(float64(len(copied) - cnt))
-						return
-					}
+				for _, item := range items {
+					m.postingsCaches[i].StorePostings(blockID, item.key, item.postings, tenant)
+				}
+				if dropped > 0 {
+					m.backfillDroppedItems[storecache.CacheTypePostings].Add(float64(dropped))
 				}
 			}); errors.Is(err, cacheutil.ErrAsyncBufferFull) {
 				m.backfillDroppedItems[storecache.CacheTypePostings].Add(float64(len(values)))

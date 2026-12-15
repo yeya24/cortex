@@ -18,6 +18,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/fileutil"
@@ -701,4 +702,58 @@ func (c *mmapKeyRecordingCache) FetchMultiPostings(_ context.Context, _ ulid.ULI
 		hits[k] = c.hit
 	}
 	return hits, nil
+}
+
+func Test_copyPostingsKey(t *testing.T) {
+	for _, l := range []labels.Label{
+		{Name: "job", Value: "api"},
+		{Name: "job", Value: ""},
+		{Name: "", Value: "api"},
+		{Name: "", Value: ""},
+	} {
+		c := copyPostingsKey(l)
+		require.Equal(t, l, c)
+		for _, s := range []string{c.Name, c.Value} {
+			if len(s) == 0 {
+				continue
+			}
+			p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+			for _, orig := range []string{l.Name, l.Value} {
+				if len(orig) == 0 {
+					continue
+				}
+				o := uintptr(unsafe.Pointer(unsafe.StringData(orig)))
+				require.False(t, p >= o && p < o+uintptr(len(orig)), "copy of %v shares memory with the original", l)
+			}
+		}
+	}
+}
+
+func Test_MultiLevelCache_FetchMultiPostingsBackfillLimit(t *testing.T) {
+	const (
+		maxBackfillItems = 2
+		numHits          = 5
+	)
+	ctx := context.Background()
+	blockID := ulid.MustNew(1, nil)
+
+	keys := make([]labels.Label, 0, numHits)
+	for i := 0; i < numHits; i++ {
+		keys = append(keys, labels.Label{Name: unmappedKeyTestLabelName, Value: fmt.Sprintf("value-%d", i)})
+	}
+	l0, l1 := &mmapKeyRecordingCache{}, &mmapKeyRecordingCache{hit: []byte("postings")}
+	reg := prometheus.NewRegistry()
+	cfg := MultiLevelIndexCacheConfig{MaxAsyncConcurrency: 1, MaxAsyncBufferSize: 10, MaxBackfillItems: maxBackfillItems}
+	c := newMultiLevelCache(reg, cfg, [][]string{{}, {}}, l0, l1)
+
+	hits, misses := c.FetchMultiPostings(ctx, blockID, keys, unmappedKeyTestTenant)
+	require.Len(t, hits, numHits)
+	require.Empty(t, misses)
+	c.(*multiLevelCache).backfillProcessor.Stop()
+
+	require.Len(t, l0.stored, maxBackfillItems)
+	for _, l := range l0.stored {
+		require.Contains(t, keys, l)
+	}
+	require.Equal(t, float64(numHits-maxBackfillItems), promtestutil.ToFloat64(c.(*multiLevelCache).backfillDroppedItems[storecache.CacheTypePostings]))
 }
