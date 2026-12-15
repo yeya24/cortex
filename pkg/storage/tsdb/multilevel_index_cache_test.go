@@ -2,9 +2,16 @@ package tsdb
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
+	"time"
+	"unsafe"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/efficientgo/core/testutil"
@@ -13,6 +20,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/fileutil"
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/thanos/pkg/cacheutil"
 	storecache "github.com/thanos-io/thanos/pkg/store/cache"
@@ -537,4 +545,160 @@ func (m *mockIndexCache) FetchMultiSeries(_ context.Context, blockID ulid.ULID, 
 	}
 
 	return map[storage.SeriesRef][]byte{}, ids
+}
+
+const (
+	unmappedKeyTestLabelName  = "job"
+	unmappedKeyTestLabelValue = "unmapped-key-test-value"
+	unmappedKeyTestTenant     = "user-1"
+	unmappedKeyTestTimeout    = 30 * time.Second
+)
+
+// Test_MultiLevelCache_PostingsKeyOutlivesMapping verifies that the multi-level
+// cache does not read a postings key after the caller returns. A postings key
+// can point into the memory-mapped index-header of a block, which is unmapped
+// once the block is closed, while the multi-level cache stores entries on the
+// backfill goroutines later on.
+func Test_MultiLevelCache_PostingsKeyOutlivesMapping(t *testing.T) {
+	ctx := context.Background()
+	blockID := ulid.MustNew(1, nil)
+	postings := []byte("postings")
+
+	testCases := map[string]struct {
+		// call runs the operation under test with a key that aliases the mapping.
+		// l1 is the second level of the cache.
+		call func(c storecache.IndexCache, key labels.Label, l1 *mmapKeyRecordingCache)
+	}{
+		"StorePostings": {
+			call: func(c storecache.IndexCache, key labels.Label, _ *mmapKeyRecordingCache) {
+				c.StorePostings(blockID, key, postings, unmappedKeyTestTenant)
+			},
+		},
+		"FetchMultiPostings backfill": {
+			call: func(c storecache.IndexCache, key labels.Label, l1 *mmapKeyRecordingCache) {
+				l1.hit = postings
+				hits, misses := c.FetchMultiPostings(ctx, blockID, []labels.Label{key}, unmappedKeyTestTenant)
+				require.Len(t, hits, 1)
+				require.Empty(t, misses)
+			},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			key, unmap := mmappedLabel(t, unmappedKeyTestLabelName, unmappedKeyTestLabelValue)
+
+			l0, l1 := &mmapKeyRecordingCache{}, &mmapKeyRecordingCache{}
+			cfg := MultiLevelIndexCacheConfig{MaxAsyncConcurrency: 1, MaxAsyncBufferSize: 10, MaxBackfillItems: 10}
+			c := newMultiLevelCache(prometheus.NewRegistry(), cfg, [][]string{{}, {}}, l0, l1)
+			mlc := c.(*multiLevelCache)
+
+			// Occupy the only backfill worker, so that the stores enqueued by the
+			// operation under test run only after the mapping is gone.
+			started, release := make(chan struct{}), make(chan struct{})
+			require.NoError(t, mlc.backfillProcessor.EnqueueAsync(func() {
+				close(started)
+				<-release
+			}))
+			<-started
+
+			tc.call(c, key, l1)
+
+			// The caller is done with the key: close the block, unmapping the key.
+			unmap()
+			close(release)
+
+			stopped := make(chan struct{})
+			go func() {
+				mlc.backfillProcessor.Stop()
+				close(stopped)
+			}()
+			select {
+			case <-stopped:
+			case <-time.After(unmappedKeyTestTimeout):
+				t.Fatalf("backfill operations did not finish within %s", unmappedKeyTestTimeout)
+			}
+
+			storedCount := 0
+			for _, rc := range []*mmapKeyRecordingCache{l0, l1} {
+				require.Empty(t, rc.faults, "a postings key was read after its memory was unmapped")
+				for _, l := range rc.stored {
+					require.Equal(t, labels.Label{Name: unmappedKeyTestLabelName, Value: unmappedKeyTestLabelValue}, l)
+				}
+				storedCount += len(rc.stored)
+			}
+			require.Positive(t, storedCount, "no postings were stored")
+		})
+	}
+}
+
+// mmappedLabel returns a label whose Name and Value point into a memory-mapped
+// file, as postings keys built from index-header label values do, and a function
+// unmapping the file.
+func mmappedLabel(t *testing.T, name, value string) (labels.Label, func()) {
+	path := filepath.Join(t.TempDir(), "index-header")
+	require.NoError(t, os.WriteFile(path, []byte(name+value), 0o600))
+	f, err := fileutil.OpenMmapFile(path)
+	require.NoError(t, err)
+
+	b := f.Bytes()
+	l := labels.Label{
+		Name:  unsafe.String(&b[0], len(name)),
+		Value: unsafe.String(&b[len(name)], len(value)),
+	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			require.NoError(t, f.Close())
+		}
+	})
+	return l, func() {
+		closed = true
+		require.NoError(t, f.Close())
+	}
+}
+
+// mmapKeyRecordingCache records the postings keys it is asked to store. Reading a
+// key whose memory has been unmapped is recorded as a fault instead of crashing
+// the test binary.
+type mmapKeyRecordingCache struct {
+	storecache.IndexCache
+
+	// hit, if set, is returned for every key passed to FetchMultiPostings.
+	hit []byte
+
+	mtx    sync.Mutex
+	stored []labels.Label
+	faults []string
+}
+
+func (c *mmapKeyRecordingCache) StorePostings(_ ulid.ULID, l labels.Label, _ []byte, _ string) {
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if r := recover(); r != nil {
+			c.mtx.Lock()
+			defer c.mtx.Unlock()
+			fault := fmt.Sprint(r)
+			if e, ok := r.(interface{ Addr() uintptr }); ok {
+				fault = fmt.Sprintf("%s (fault address %#x)", fault, e.Addr())
+			}
+			c.faults = append(c.faults, fault)
+		}
+	}()
+	copied := labels.Label{Name: strings.Clone(l.Name), Value: strings.Clone(l.Value)}
+
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	c.stored = append(c.stored, copied)
+}
+
+func (c *mmapKeyRecordingCache) FetchMultiPostings(_ context.Context, _ ulid.ULID, keys []labels.Label, _ string) (map[labels.Label][]byte, []labels.Label) {
+	if c.hit == nil {
+		return map[labels.Label][]byte{}, keys
+	}
+	hits := make(map[labels.Label][]byte, len(keys))
+	for _, k := range keys {
+		hits[k] = c.hit
+	}
+	return hits, nil
 }
