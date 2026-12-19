@@ -16,6 +16,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/storage/bucket"
 	cortex_tsdb "github.com/cortexproject/cortex/pkg/storage/tsdb"
 	"github.com/cortexproject/cortex/pkg/util"
+	cortex_errors "github.com/cortexproject/cortex/pkg/util/errors"
 	"github.com/cortexproject/cortex/pkg/util/users"
 )
 
@@ -78,8 +79,8 @@ func (api *TenantDeletionAPI) DeleteTenantStatus(w http.ResponseWriter, r *http.
 		return
 	}
 
-	result := DeleteTenantStatusResponse{}
-	result.TenantID = userID
+	result := DeleteTenantStatusResponse{
+		TenantID: userID}
 	result.BlocksDeleted, err = api.isBlocksForUserDeleted(ctx, userID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -102,8 +103,9 @@ func (api *TenantDeletionAPI) isBlocksForUserDeleted(ctx context.Context, userID
 			return nil
 		}
 
-		// Used as shortcut to stop iteration.
-		return errBlockFound
+		// Used as shortcut to stop iteration. Marked non-retryable so that a retrying
+		// bucket client returns it right away instead of listing the tenant again.
+		return cortex_errors.NewNonRetryableError(errBlockFound)
 	})
 
 	if errors.Is(err, errBlockFound) {

@@ -2,6 +2,7 @@ package v1
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -40,6 +41,29 @@ const (
 	query        = "/api/v1/query_range?end=1536716898&query=sum%28container_memory_rss%29+by+%28namespace%29&start=1536673680&step=120"
 	responseBody = `{"status":"success","data":{"resultType":"Matrix","result":[{"metric":{"foo":"bar"},"values":[[1536673680,"137"],[1536673780,"137"]]}]}}`
 )
+
+func TestFrontendFailsWhenSubserviceFails(t *testing.T) {
+	cfg := Config{}
+	flagext.DefaultValues(&cfg)
+	f, err := New(cfg, MockLimits{}, log.NewNopLogger(), nil, transport.NewRetry(0, nil))
+	require.NoError(t, err)
+
+	// Replace the subservices with one that fails once it is running.
+	fail := make(chan struct{})
+	f.subservices, err = services.NewManager(services.NewBasicService(nil, func(context.Context) error {
+		<-fail
+		return errors.New("subservice error")
+	}, nil))
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), f))
+
+	close(fail)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.ErrorContains(t, f.AwaitTerminated(ctx), "frontend subservice failed")
+	require.Equal(t, services.Failed, f.State())
+}
 
 func TestFrontend(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +141,7 @@ func TestFrontendPropagateTrace(t *testing.T) {
 }
 
 func TestFrontendCheckReady(t *testing.T) {
-	limits := MockLimits{MockLimits: queue.MockLimits{MaxOutstanding: 100}}
+	limits := MockLimits{MaxOutstanding: 100}
 	for _, tt := range []struct {
 		name             string
 		connectedClients int
@@ -247,7 +271,7 @@ func testFrontend(t *testing.T, config Config, handler http.Handler, test func(a
 	httpListen, err := net.Listen("tcp", "localhost:0")
 	require.NoError(t, err)
 
-	limits := MockLimits{MockLimits: queue.MockLimits{MaxOutstanding: 100}}
+	limits := MockLimits{MaxOutstanding: 100}
 	v1, err := New(config, limits, logger, reg, transport.NewRetry(0, nil))
 	require.NoError(t, err)
 	require.NotNil(t, v1)
@@ -274,7 +298,7 @@ func testFrontend(t *testing.T, config Config, handler http.Handler, test func(a
 	r.PathPrefix("/").Handler(middleware.Merge(
 		middleware.AuthenticateUser,
 		middleware.Tracer{},
-	).Wrap(transport.NewHandler(handlerCfg, tenantFederationCfg, rt, logger, nil)))
+	).Wrap(transport.NewHandler(handlerCfg, tenantFederationCfg, nil, rt, logger, nil)))
 
 	httpServer := http.Server{
 		Handler: r,
